@@ -22,7 +22,70 @@ input{width:84px;background:#fff;border:0;border-radius:8px;padding:8px;font-siz
 <canvas id="c"></canvas>
 <div id="hud"><div id="score">0 : 0</div><div id="msg"></div></div>
 <div id="bar"><button data-l="0">Легко</button><button data-l="1" class="on">Средне</button><button data-l="2">Сложно</button><button id="new">Заново</button><div id="net"></div><button id="host">Создать комнату</button><input id="code" maxlength="5" placeholder="Код"><button id="join">Войти</button></div>
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.10.4/dist/mqtt.min.js"></script>
+<script>
+// Peer-like API over a public MQTT broker: both phones connect outward, so NAT does not matter
+class Peer{
+  constructor(id){
+    this.id=id||'g-'+Math.random().toString(36).slice(2,10);this.h={};this.connections={};this.destroyed=false;this.disconnected=false;
+    const top=i=>'fp-games-rd/'+i;this.top=top;
+    this.client=mqtt.connect('wss://broker.emqx.io:8084/mqtt',{reconnectPeriod:1000,connectTimeout:8000});
+    let opened=false;
+    this.client.on('connect',()=>this.client.subscribe(top(this.id),()=>{if(!opened&&!this.destroyed){opened=true;this.emit('open',this.id)}}));
+    this.client.on('message',(_,raw)=>{let m;try{m=JSON.parse(raw)}catch(_){return}this.receive(m)});
+    this.fail=setTimeout(()=>{if(!opened&&!this.destroyed)this.emit('error',{type:'network'})},10000);
+    this.beat=setInterval(()=>{
+      for(const [c] of Object.values(this.connections)){
+        if(Date.now()-c.seen>7000)this.drop(c);else this.post(c.peer,'ping');
+      }
+    },2000);
+  }
+  on(e,f){this.h[e]=f}
+  emit(e,v){this.h[e]?.(v)}
+  post(to,k,d){if(!this.destroyed)this.client.publish(this.top(to),JSON.stringify({f:this.id,k,d}))}
+  link(remote){
+    const self=this,h={},sent={};
+    const c={peer:remote,open:false,seen:Date.now(),h,on(e,f){h[e]=f},
+      send(d){
+        if(!c.open)return;
+        if(d.t==='s'||d.t==='p'||d.t==='i'){const now=Date.now();if(now-(sent[d.t]||0)<30)return;sent[d.t]=now}
+        self.post(remote,'d',d);
+      },
+      close(){self.post(remote,'x');self.drop(c)}};
+    this.connections[remote]=[c];return c;
+  }
+  drop(c){
+    if(this.connections[c.peer]?.[0]!==c)return;
+    delete this.connections[c.peer];const was=c.open;c.open=false;if(was)c.h.close?.();
+  }
+  connect(remote){
+    const c=this.link(remote);this.post(remote,'c');
+    setTimeout(()=>{if(!c.open&&!this.destroyed){this.drop(c);this.emit('error',{type:'peer-unavailable'})}},4000);
+    return c;
+  }
+  receive(m){
+    if(this.destroyed||!m||typeof m.f!=='string')return;
+    let c=this.connections[m.f]?.[0];
+    if(m.k==='c'){
+      if(c)return;
+      c=this.link(m.f);this.emit('connection',c);this.post(m.f,'a');c.open=true;c.h.open?.();
+    }else if(!c)return;
+    else{
+      c.seen=Date.now();
+      if(m.k==='a'&&!c.open){c.open=true;c.h.open?.()}
+      else if(m.k==='d'&&c.open&&m.d)c.h.data?.(m.d);
+      else if(m.k==='x')this.drop(c);
+    }
+  }
+  reconnect(){}
+  destroy(){
+    if(this.destroyed)return;
+    for(const [c] of Object.values(this.connections))this.post(c.peer,'x');
+    this.destroyed=true;this.connections={};clearTimeout(this.fail);clearInterval(this.beat);this.client.end();
+  }
+}
+if(!window.mqtt)window.Peer=null;else window.Peer=Peer;
+</script>
 <script>
 const cv=document.getElementById('c'),g=cv.getContext('2d');
 const G=9.81,R=.02,HW=.7625,LEN=2.74,NET=1.37,NH=.1525,E=.85;
@@ -263,13 +326,13 @@ function knock(){
   retry=setTimeout(knock,8000);
 }
 $('host').onclick=()=>{
-  if(!window.Peer)return net('Не загрузилась библиотека PeerJS');
+  if(!window.Peer)return net('Не загрузилась библиотека связи');
   drop();setMode('host');lock(true);
   hostCode=Array.from({length:5},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.random()*31|0]).join('');
   net('Создаём комнату…');openHost();
 };
 $('join').onclick=()=>{
-  if(!window.Peer)return net('Не загрузилась библиотека PeerJS');
+  if(!window.Peer)return net('Не загрузилась библиотека связи');
   const code=$('code').value.trim().toUpperCase();
   if(!code)return net('Введите код комнаты');
   drop();setMode('guest');lock(true);joinCode=code;tries=0;
