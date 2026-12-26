@@ -204,10 +204,12 @@ function loop(t){
 const net=t=>$('net').textContent=t;
 const PREFIX='fp-pingpong-';
 function setMode(m){mode=m;me=ai=0;lastW=null;ready()}
-function drop(){if(peer)peer.destroy();peer=conn=null;setMode('bot')}
+let hostCode='',joinCode='',retry=0,tries=0;
+function lock(on){$('code').style.display=$('join').style.display=$('host').style.display=on?'none':''}
+function drop(){clearTimeout(retry);if(peer)peer.destroy();peer=conn=null;hostCode=joinCode='';lock(false);setMode('bot')}
 function wire(c){
   conn=c;
-  c.on('open',()=>{net('Друг подключён');setMode(mode)});
+  c.on('open',()=>{clearTimeout(retry);net(mode==='host'?'Друг подключён, играйте!':'Вы в игре!');setMode(mode)});
   c.on('data',d=>{
     if(mode==='host'){
       if(d.t==='p'){Object.assign(rp,{x:+d.x||0,y:+d.y||0,vx:+d.vx||0,vy:+d.vy||0});seen=d.seen;opp.x=-rp.x;opp.y=rp.y;remoteHit()}
@@ -217,38 +219,67 @@ function wire(c){
       me=d.me;ai=d.ai;state=d.state;first=d.first;lastW=d.lastW;seen=d.clock;
     }
   });
-  c.on('close',()=>{net('Соединение закрыто');drop()});
+  c.on('close',()=>{
+    if(conn!==c)return;
+    conn=null;
+    if(mode==='host'){net('Друг вышел. Комната '+hostCode+' открыта, он может зайти снова');setMode('host')}
+    else{net('Соединение потеряно, пробуем снова…');tries=0;knock()}
+  });
 }
-function online(m,id){
-  if(!window.Peer)return net('Не загрузилась библиотека PeerJS');
-  drop();setMode(m);peer=id?new Peer(id):new Peer();
-  peer.on('error',e=>{net('Ошибка: '+e.type);drop()});
-  return peer;
+function openHost(){
+  if(peer)peer.destroy();
+  const p=peer=new Peer(PREFIX+hostCode);
+  p.on('open',invitation);
+  p.on('connection',c=>{if(conn&&conn.open)return c.on('open',()=>c.close());wire(c)});
+  p.on('disconnected',()=>{if(peer===p&&!p.destroyed)setTimeout(()=>{if(peer===p&&!p.destroyed&&p.disconnected)p.reconnect()},1000)});
+  p.on('error',e=>{
+    if(peer!==p)return;
+    net('Связь прервалась ('+e.type+'), восстанавливаем…');
+    clearTimeout(retry);
+    retry=setTimeout(()=>{if(peer!==p)return;if(p.destroyed)openHost();else if(p.disconnected)p.reconnect();else invitation()},2000);
+  });
+}
+function invitation(){
+  if(conn&&conn.open)return;
+  const url=location.href.split('#')[0]+'#'+hostCode;
+  if(!location.protocol.startsWith('http'))return net('Комната '+hostCode+' открыта. Ждём друга…');
+  net('Вы уже в комнате, ждём друга. Нажмите сюда, чтобы отправить ссылку: '+url);
+  $('net').onclick=()=>{
+    if(conn&&conn.open)return;
+    if(navigator.share)navigator.share({url}).catch(()=>{});
+    else navigator.clipboard?.writeText(url).then(()=>net('Ссылка скопирована: '+url)).catch(()=>{});
+  };
+}
+// guest keeps knocking: the host's phone may be asleep while they send the link
+function knock(){
+  clearTimeout(retry);
+  if(conn&&conn.open)return;
+  if(++tries>20){net('Не получилось. Проверьте, что у друга открыта игра, или включите обоим один Wi-Fi и обновите страницу');return}
+  if(peer)peer.destroy();
+  conn=null;
+  const p=peer=new Peer();
+  p.on('open',()=>{if(peer===p)wire(p.connect(PREFIX+joinCode,{reliable:true}))});
+  p.on('error',e=>{if(peer!==p)return;net('Ждём создателя комнаты… ('+e.type+')');clearTimeout(retry);retry=setTimeout(knock,3000)});
+  retry=setTimeout(knock,8000);
 }
 $('host').onclick=()=>{
-  const code=Array.from({length:5},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.random()*31|0]).join('');
-  if(!online('host',PREFIX+code))return;
-  net('Создаём комнату…');
-  peer.on('open',()=>{
-    const url=location.href.split('#')[0]+'#'+code,web=location.protocol.startsWith('http');
-    net(web?'Отправьте другу ссылку: '+url:'Код комнаты: '+code+'. Отправьте его другу');
-    if(web){
-      net('Нажмите сюда, чтобы отправить ссылку: '+url);
-      $('net').onclick=()=>{
-        if(navigator.share)navigator.share({url}).catch(()=>{});
-        else navigator.clipboard?.writeText(url).then(()=>net('Ссылка скопирована: '+url)).catch(()=>{});
-      };
-    }
-  });
-  peer.on('connection',c=>{if(conn&&conn.open)return c.on('open',()=>c.close());wire(c)});
+  if(!window.Peer)return net('Не загрузилась библиотека PeerJS');
+  drop();setMode('host');lock(true);
+  hostCode=Array.from({length:5},()=>'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[Math.random()*31|0]).join('');
+  net('Создаём комнату…');openHost();
 };
 $('join').onclick=()=>{
+  if(!window.Peer)return net('Не загрузилась библиотека PeerJS');
   const code=$('code').value.trim().toUpperCase();
   if(!code)return net('Введите код комнаты');
-  if(!online('guest'))return;
-  net('Подключаемся…');
-  peer.on('open',()=>wire(peer.connect(PREFIX+code,{reliable:true})));
+  drop();setMode('guest');lock(true);joinCode=code;tries=0;
+  net('Подключаемся…');knock();
 };
+document.addEventListener?.('visibilitychange',()=>{
+  if(document.visibilityState!=='visible')return;
+  if(mode==='host'&&peer&&!(conn&&conn.open)){if(peer.destroyed)openHost();else if(peer.disconnected)peer.reconnect()}
+  if(mode==='guest'&&!(conn&&conn.open)){tries=0;knock()}
+});
 document.querySelectorAll('[data-l]').forEach(b=>b.onclick=()=>{level=+b.dataset.l;document.querySelectorAll('[data-l]').forEach(o=>o.classList.toggle('on',o===b));if(mode!=='guest')reset()});
 $('new').onclick=()=>{if(mode!=='guest')reset()};
 ready();requestAnimationFrame(loop);
