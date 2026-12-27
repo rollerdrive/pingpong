@@ -36,7 +36,7 @@ class Peer{
     this.fail=setTimeout(()=>{if(!opened&&!this.destroyed)this.emit('error',{type:'network'})},10000);
     this.beat=setInterval(()=>{
       for(const [c] of Object.values(this.connections)){
-        if(Date.now()-c.seen>7000)this.drop(c);else this.post(c.peer,'ping');
+        if(Date.now()-c.seen>7000)this.drop(c);else this.post(c.peer,'ping',Date.now());
       }
     },2000);
   }
@@ -72,6 +72,8 @@ class Peer{
     }else if(!c)return;
     else{
       c.seen=Date.now();
+      if(m.k==='ping'&&m.d)this.post(m.f,'pong',m.d);
+      if(m.k==='pong')window.pingMs=Date.now()-m.d;
       if(m.k==='a'&&!c.open){c.open=true;c.h.open?.()}
       else if(m.k==='d'&&c.open&&m.d)c.h.data?.(m.d);
       else if(m.k==='x')this.drop(c);
@@ -198,7 +200,7 @@ function step(dt){
   // opponent paddle
   if(mode==='host'){
     if(last===0&&bounced&&b.vz>0&&!cross&&b.z>=LEN)cross={t:clock,x:b.x,y:b.y,vz:b.vz};
-    if(cross&&clock-cross.t<.6)return;
+    if(cross&&clock-cross.t<1)return;
   }
   else if(last===0&&bounced&&b.vz>0&&(b.z>=LEN+.05||(b.z>1.6&&b.vy<0&&b.y<.07))){
     if(Math.abs(b.x-opp.x)<.14&&b.y>-.1&&b.y<.8)shoot(1,rnd(L.aim),.35+Math.random()*.45,L.T,true);
@@ -216,6 +218,20 @@ function remoteHit(){
     const tx=(c.x-opp.x)*2.5-rp.vx*.22+rnd(.06),tz=LEN-(2.05+up*.22+(c.y-opp.y)*1.5);
     cross=null;shoot(1,tx,tz,.72-Math.max(0,up)*.11,!(up>2.2&&c.y<.12));
   }else{cross=null;fault()}
+}
+
+// guest: keep the ball flying between network packets, then ease onto the host's path
+let nb=null;
+function predict(dt){
+  if(!nb||state!=='play'){if(nb)seen=nb.clock;return}
+  if(nb.age<.2){
+    nb.age+=dt;nb.vy-=G*dt;nb.x+=nb.vx*dt;nb.y+=nb.vy*dt;nb.z+=nb.vz*dt;
+    if(nb.y<R&&nb.vy<0&&Math.abs(nb.x)<=HW&&nb.z>=0&&nb.z<=LEN){nb.y=R;nb.vy*=-E}
+    ball.x+=nb.vx*dt;ball.y+=nb.vy*dt;ball.z+=nb.vz*dt;
+  }
+  const k=Math.min(1,dt*14);
+  ball.x+=(nb.x-ball.x)*k;ball.y+=(nb.y-ball.y)*k;ball.z+=(nb.z-ball.z)*k;
+  seen=nb.clock+nb.age;
 }
 
 function poly(pts,fill){g.beginPath();pts.forEach((p,i)=>{const q=P(...p);i?g.lineTo(q.x,q.y):g.moveTo(q.x,q.y)});g.closePath();g.fillStyle=fill;g.fill()}
@@ -255,10 +271,12 @@ function loop(t){
     const k=Math.min(1,dt*25);
     pad.vx+=((pad.x-pad.px)/dt-pad.vx)*k;pad.vy+=((pad.y-pad.py)/dt-pad.vy)*k;pad.px=pad.x;pad.py=pad.y;
     if(mode==='guest'){
+      predict(dt);
+      if(window.pingMs&&conn&&conn.open)net('Вы в игре! Задержка '+window.pingMs+' мс');
       if(conn&&conn.open)conn.send({t:'p',x:pad.x,y:pad.y,vx:pad.vx,vy:pad.vy,seen});
     }else{
       for(let i=0;i<8;i++){clock+=dt/8;step(dt/8)}
-      if(mode==='host'&&conn&&conn.open)conn.send({t:'s',b:[ball.x,ball.y,ball.z],p:[pad.x,pad.y],me,ai,state,first,lastW,clock});
+      if(mode==='host'&&conn&&conn.open)conn.send({t:'s',b:[ball.x,ball.y,ball.z],v:[ball.vx,ball.vy,ball.vz],p:[pad.x,pad.y],me,ai,state,first,lastW,clock});
     }
     hud();
   }
@@ -278,8 +296,8 @@ function wire(c){
       if(d.t==='p'){Object.assign(rp,{x:+d.x||0,y:+d.y||0,vx:+d.vx||0,vy:+d.vy||0});seen=d.seen;opp.x=-rp.x;opp.y=rp.y;remoteHit()}
       else if(d.t==='tap'){if(state==='over')reset();else if(state==='serve'&&server()===1)serve(1)}
     }else if(d.t==='s'){
-      const [x,y,z]=d.b;ball.x=x;ball.y=y;ball.z=z;opp.x=-d.p[0];opp.y=d.p[1];
-      me=d.me;ai=d.ai;state=d.state;first=d.first;lastW=d.lastW;seen=d.clock;
+      const [x,y,z]=d.b,[vx,vy,vz]=d.v||[0,0,0];nb={x,y,z,vx,vy,vz,age:0,clock:d.clock};if(d.state!=='play'||Math.hypot(ball.x-x,ball.z-z)>.7)Object.assign(ball,{x,y,z});opp.x=-d.p[0];opp.y=d.p[1];
+      me=d.me;ai=d.ai;state=d.state;first=d.first;lastW=d.lastW;
     }
   });
   c.on('close',()=>{
